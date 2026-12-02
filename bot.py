@@ -46,7 +46,6 @@ logging.basicConfig(
 
 logger = logging.getLogger("ReelsMaster")
 
-# Не выводим HTTP-адреса Telegram API с секретным токеном.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
@@ -94,15 +93,11 @@ async def safe_edit(message, text):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Получена команда START")
-
     await update.effective_message.reply_text(
         "🎬 Добро пожаловать в ReelsMaster AI — Шаран!\n\n"
-        "Отправь ссылку на общедоступное видео, "
-        "которое разрешено скачивать.\n\n"
+        "Отправь ссылку на общедоступное видео.\n\n"
         "Поддерживаются YouTube, TikTok, Instagram, "
         "VK, OK, Rutube, Reddit, Twitch, X и Dailymotion.\n\n"
-        "Команды:\n"
         "/start — начать\n"
         "/help — помощь\n"
         "/about — о проекте"
@@ -110,22 +105,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Получена команда HELP")
-
     await update.effective_message.reply_text(
         "📥 Как пользоваться ботом:\n\n"
         "1. Скопируй ссылку на видео.\n"
         "2. Отправь её мне.\n"
         "3. Дождись результата.\n\n"
         "Закрытые видео и материалы, требующие авторизации, "
-        "не скачиваются.\n\n"
-        "Фотоальбомы вместо видео бот не отправляет."
+        "могут быть недоступны.\n\n"
+        "Максимальный размер файла — 49 МБ."
     )
 
 
 async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Получена команда ABOUT")
-
     await update.effective_message.reply_text(
         "🎬 ReelsMaster AI — Шаран.\n\n"
         "Бот помогает получать доступные видеофайлы "
@@ -137,7 +128,7 @@ async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     url = message.text.strip()
 
-    logger.info("Получена ссылка для скачивания")
+    logger.info("Получена новая ссылка")
 
     if not valid_video_url(url):
         await message.reply_text(
@@ -147,9 +138,15 @@ async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    status = await message.reply_text(
-        "🔎 Проверяю ссылку..."
-    )
+    if download_lock.locked():
+        status = await message.reply_text(
+            "⏳ Предыдущая загрузка ещё выполняется.\n"
+            "Твоя ссылка поставлена в очередь. Пожалуйста, подожди."
+        )
+    else:
+        status = await message.reply_text(
+            "🔎 Проверяю ссылку..."
+        )
 
     context.application.create_task(
         process_download(message, url, status),
@@ -159,12 +156,17 @@ async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def process_download(message, url, status):
     async with download_lock:
-        await safe_edit(status, "📥 Начинаю скачивание видео...")
+        await safe_edit(
+            status,
+            "📥 Начинаю скачивание видео. Пожалуйста, подожди..."
+        )
+
+        process = None
 
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_path = Path(temp_dir)
-                output = str(temp_path / "%(id)s.%(ext)s")
+                output = str(temp_path / "%(extractor)s_%(id)s.%(ext)s")
 
                 command = [
                     sys.executable,
@@ -196,19 +198,27 @@ async def process_download(message, url, status):
                         process.communicate(),
                         timeout=DOWNLOAD_TIMEOUT,
                     )
+
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.communicate()
+
                     await safe_edit(
                         status,
-                        "⌛ Скачивание заняло слишком много времени. "
-                        "Попробуй позже."
+                        "⌛ Скачивание заняло больше четырёх минут.\n"
+                        "Попробуй другую ссылку или повтори позже."
                     )
+
                     logger.warning("Превышено время ожидания yt-dlp")
                     return
 
-                stdout_text = stdout.decode(errors="replace").strip()
-                stderr_text = stderr.decode(errors="replace").strip()
+                stdout_text = stdout.decode(
+                    errors="replace"
+                ).strip()
+
+                stderr_text = stderr.decode(
+                    errors="replace"
+                ).strip()
 
                 logger.info(
                     "yt-dlp завершился с кодом %s",
@@ -216,23 +226,39 @@ async def process_download(message, url, status):
                 )
 
                 if process.returncode != 0:
+                    error_text = stderr_text or stdout_text
+
                     logger.error(
                         "Ошибка yt-dlp: %s",
-                        redact_urls(stderr_text or stdout_text)[-3000:],
+                        redact_urls(error_text)[-3000:],
                     )
-                    await safe_edit(
-                        status,
-                        "❌ Не удалось получить видео.\n\n"
-                        "Возможно, площадка ограничивает скачивание, "
-                        "видео закрыто или формат недоступен.\n"
-                        "Попробуй другую общедоступную ссылку."
-                    )
+
+                    if (
+                        "Sign in to confirm" in error_text
+                        or "not a bot" in error_text.lower()
+                    ):
+                        await safe_edit(
+                            status,
+                            "⚠️ YouTube требует подтверждения аккаунта.\n\n"
+                            "Сейчас загрузить это видео не удалось. "
+                            "Попробуй другую общедоступную ссылку."
+                        )
+                    else:
+                        await safe_edit(
+                            status,
+                            "❌ Не удалось получить видео.\n\n"
+                            "Площадка могла ограничить загрузку, "
+                            "видео может быть закрытым "
+                            "или формат недоступен."
+                        )
+
                     return
 
                 filepath = None
 
                 for line in reversed(stdout_text.splitlines()):
                     candidate = Path(line.strip().strip('"'))
+
                     if candidate.is_file():
                         filepath = candidate
                         break
@@ -245,24 +271,27 @@ async def process_download(message, url, status):
                 video_files = [
                     item for item in all_files
                     if item.suffix.lower() in VIDEO_EXTENSIONS
+                    and not item.name.endswith(".part")
                 ]
 
                 if filepath is None and video_files:
                     filepath = max(
                         video_files,
-                        key=lambda item: item.stat().st_mtime,
+                        key=lambda item: item.stat().st_size,
                     )
 
                 if filepath is None:
                     logger.error(
-                        "Видео не найдено. Файлы: %s. Ошибка: %s",
+                        "Видео не найдено. Файлы: %s. Вывод: %s",
                         [item.name for item in all_files],
                         redact_urls(stderr_text[-2000:]),
                     )
+
                     await safe_edit(
                         status,
-                        "❌ Площадка не вернула видеофайл. "
-                        "Возможно, ссылка ведёт на фотографии."
+                        "❌ Загрузка завершилась, "
+                        "но видеофайл не найден.\n"
+                        "Попробуй другую ссылку."
                     )
                     return
 
@@ -271,21 +300,24 @@ async def process_download(message, url, status):
                 if extension not in VIDEO_EXTENSIONS:
                     await safe_edit(
                         status,
-                        "❌ Вместо видео площадка вернула "
-                        "фотографию или другой файл."
+                        "❌ Площадка вернула не видеофайл."
                     )
                     return
 
                 file_size = filepath.stat().st_size
 
                 if file_size == 0:
-                    await safe_edit(status, "❌ Получен пустой файл.")
+                    await safe_edit(
+                        status,
+                        "❌ Получен пустой файл."
+                    )
                     return
 
                 if file_size > MAX_SIZE:
                     await safe_edit(
                         status,
-                        "⚠️ Видео слишком большое. Максимум — 49 МБ."
+                        "⚠️ Видео слишком большое.\n"
+                        "Максимальный размер — 49 МБ."
                     )
                     return
 
@@ -313,7 +345,11 @@ async def process_download(message, url, status):
                             connect_timeout=30,
                         )
 
-                await safe_edit(status, "✅ Готово! Видео отправлено.")
+                await safe_edit(
+                    status,
+                    "✅ Готово! Видео отправлено."
+                )
+
                 logger.info("Видео успешно отправлено")
 
         except Exception as error:
@@ -321,19 +357,26 @@ async def process_download(message, url, status):
                 "Ошибка обработки видео: %s",
                 redact_urls(error),
             )
+
             await safe_edit(
                 status,
-                "❌ Произошла ошибка при обработке видео. "
+                "❌ Произошла ошибка при обработке видео.\n"
                 "Попробуй ещё раз позже."
             )
 
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                    await process.wait()
+                except Exception:
+                    pass
+
 
 async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
-    error = context.error
-
     logger.error(
         "Ошибка обработки Telegram update: %s",
-        redact_urls(error),
+        redact_urls(context.error),
     )
 
 
@@ -360,10 +403,14 @@ async def health_check(reader, writer):
         await writer.drain()
 
     except Exception as error:
-        logger.warning("Health check: %s", redact_urls(error))
+        logger.warning(
+            "Health check: %s",
+            redact_urls(error),
+        )
 
     finally:
         writer.close()
+
         try:
             await writer.wait_closed()
         except Exception:
@@ -372,7 +419,9 @@ async def health_check(reader, writer):
 
 async def main():
     if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Render Environment")
+        raise RuntimeError(
+            "Не задан BOT_TOKEN в Render Environment"
+        )
 
     server = await asyncio.start_server(
         health_check,
@@ -400,46 +449,30 @@ async def main():
 
     app.add_error_handler(error_handler)
 
-    polling_task = None
-
     try:
         await app.initialize()
         await app.start()
 
-        polling_task = await app.updater.start_polling(
+        await app.updater.start_polling(
             drop_pending_updates=False,
             allowed_updates=Update.ALL_TYPES,
             error_callback=polling_error,
         )
 
-        logger.info("ReelsMaster AI запущен. Telegram polling работает.")
+        logger.info(
+            "ReelsMaster AI запущен. Telegram polling работает."
+        )
 
         async with server:
-            while True:
-                await asyncio.sleep(10)
-
-                if polling_task.done():
-                    try:
-                        polling_task.result()
-                    except Exception as error:
-                        logger.error(
-                            "Polling остановился: %s",
-                            redact_urls(error),
-                        )
-
-                    logger.warning("Перезапускаю Telegram polling")
-
-                    polling_task = await app.updater.start_polling(
-                        drop_pending_updates=False,
-                        allowed_updates=Update.ALL_TYPES,
-                        error_callback=polling_error,
-                    )
+            await server.serve_forever()
 
     finally:
         if app.updater.running:
             await app.updater.stop()
 
-        await app.stop()
+        if app.running:
+            await app.stop()
+
         await app.shutdown()
 
         server.close()
@@ -448,4 +481,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
