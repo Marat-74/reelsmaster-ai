@@ -19,7 +19,13 @@ from telegram.ext import (
 
 TOKEN = os.getenv("BOT_TOKEN")
 MAX_SIZE = 49_000_000
-DOWNLOAD_TIMEOUT = 240
+
+# Максимальное время одной загрузки — 90 секунд.
+DOWNLOAD_TIMEOUT = 90
+
+# Максимальное время отправки видео в Telegram.
+UPLOAD_TIMEOUT = 90
+
 PORT = int(os.environ.get("PORT", "10000"))
 
 ALLOWED_DOMAINS = (
@@ -37,6 +43,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".ts",
 }
 
+# Одна загрузка одновременно — бережём память Render Free.
 download_lock = asyncio.Semaphore(1)
 
 logging.basicConfig(
@@ -92,6 +99,32 @@ async def safe_edit(message, text):
         )
 
 
+async def stop_process(process):
+    """Надёжно завершает yt-dlp, если он ещё работает."""
+    if process is None or process.returncode is not None:
+        return
+
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    except Exception as error:
+        logger.warning(
+            "Ошибка остановки процесса: %s",
+            redact_urls(error),
+        )
+
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        logger.error("Процесс yt-dlp не завершился после остановки")
+    except Exception as error:
+        logger.warning(
+            "Ошибка ожидания процесса: %s",
+            redact_urls(error),
+        )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🎬 Добро пожаловать в ReelsMaster AI — Шаран!\n\n"
@@ -140,8 +173,9 @@ async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if download_lock.locked():
         status = await message.reply_text(
-            "⏳ Предыдущая загрузка ещё выполняется.\n"
-            "Твоя ссылка поставлена в очередь. Пожалуйста, подожди."
+            "⏳ Сейчас выполняется другая загрузка.\n"
+            "Твоя ссылка поставлена в очередь. "
+            "Она будет обработана после освобождения."
         )
     else:
         status = await message.reply_text(
@@ -156,17 +190,19 @@ async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def process_download(message, url, status):
     async with download_lock:
-        await safe_edit(
-            status,
-            "📥 Начинаю скачивание видео. Пожалуйста, подожди..."
-        )
-
         process = None
 
         try:
+            await safe_edit(
+                status,
+                "📥 Начинаю скачивание видео..."
+            )
+
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_path = Path(temp_dir)
-                output = str(temp_path / "%(extractor)s_%(id)s.%(ext)s")
+                output = str(
+                    temp_path / "%(extractor)s_%(id)s.%(ext)s"
+                )
 
                 command = [
                     sys.executable,
@@ -174,9 +210,9 @@ async def process_download(message, url, status):
                     "--no-playlist",
                     "--no-progress",
                     "--no-warnings",
-                    "--socket-timeout", "20",
-                    "--retries", "2",
-                    "--fragment-retries", "2",
+                    "--socket-timeout", "15",
+                    "--retries", "1",
+                    "--fragment-retries", "1",
                     "--max-filesize", str(MAX_SIZE),
                     "-f",
                     "best[height>0][ext=mp4]/best[height>0]/best",
@@ -200,16 +236,18 @@ async def process_download(message, url, status):
                     )
 
                 except asyncio.TimeoutError:
-                    process.kill()
-                    await process.communicate()
+                    logger.warning(
+                        "Истекли 90 секунд. Отменяю загрузку."
+                    )
+
+                    await stop_process(process)
 
                     await safe_edit(
                         status,
-                        "⌛ Скачивание заняло больше четырёх минут.\n"
-                        "Попробуй другую ссылку или повтори позже."
+                        "⌛ Не удалось скачать видео за 90 секунд.\n\n"
+                        "Задача отменена. Очередь освобождена. "
+                        "Попробуй другую ссылку."
                     )
-
-                    logger.warning("Превышено время ожидания yt-dlp")
                     return
 
                 stdout_text = stdout.decode(
@@ -282,9 +320,8 @@ async def process_download(message, url, status):
 
                 if filepath is None:
                     logger.error(
-                        "Видео не найдено. Файлы: %s. Вывод: %s",
+                        "Видео не найдено. Файлы: %s",
                         [item.name for item in all_files],
-                        redact_urls(stderr_text[-2000:]),
                     )
 
                     await safe_edit(
@@ -326,24 +363,42 @@ async def process_download(message, url, status):
                     "📤 Видео скачано. Отправляю в Telegram..."
                 )
 
-                with filepath.open("rb") as video:
-                    if extension == ".mp4":
-                        await message.reply_video(
-                            video=video,
-                            caption="🎬 ReelsMaster AI — Шаран",
-                            read_timeout=120,
-                            write_timeout=120,
-                            connect_timeout=30,
-                        )
-                    else:
-                        await message.reply_document(
-                            document=video,
-                            filename=filepath.name,
-                            caption="🎬 ReelsMaster AI — Шаран",
-                            read_timeout=120,
-                            write_timeout=120,
-                            connect_timeout=30,
-                        )
+                try:
+                    with filepath.open("rb") as video:
+                        if extension == ".mp4":
+                            await asyncio.wait_for(
+                                message.reply_video(
+                                    video=video,
+                                    caption="🎬 ReelsMaster AI — Шаран",
+                                    read_timeout=UPLOAD_TIMEOUT,
+                                    write_timeout=UPLOAD_TIMEOUT,
+                                    connect_timeout=30,
+                                ),
+                                timeout=UPLOAD_TIMEOUT,
+                            )
+                        else:
+                            await asyncio.wait_for(
+                                message.reply_document(
+                                    document=video,
+                                    filename=filepath.name,
+                                    caption="🎬 ReelsMaster AI — Шаран",
+                                    read_timeout=UPLOAD_TIMEOUT,
+                                    write_timeout=UPLOAD_TIMEOUT,
+                                    connect_timeout=30,
+                                ),
+                                timeout=UPLOAD_TIMEOUT,
+                            )
+
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Истекло время отправки видео в Telegram"
+                    )
+                    await safe_edit(
+                        status,
+                        "⌛ Не удалось отправить видео за 90 секунд.\n"
+                        "Попробуй позже."
+                    )
+                    return
 
                 await safe_edit(
                     status,
@@ -351,6 +406,10 @@ async def process_download(message, url, status):
                 )
 
                 logger.info("Видео успешно отправлено")
+
+        except asyncio.CancelledError:
+            logger.warning("Задача загрузки отменена")
+            raise
 
         except Exception as error:
             logger.error(
@@ -365,12 +424,7 @@ async def process_download(message, url, status):
             )
 
         finally:
-            if process is not None and process.returncode is None:
-                try:
-                    process.kill()
-                    await process.wait()
-                except Exception:
-                    pass
+            await stop_process(process)
 
 
 async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
