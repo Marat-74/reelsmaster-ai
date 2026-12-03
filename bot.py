@@ -28,8 +28,10 @@ POLLING_STALE_SECONDS = 75
 
 ALLOWED_DOMAINS = (
     "youtube.com", "youtu.be", "tiktok.com", "instagram.com",
+    "facebook.com", "fb.watch",
     "vk.com", "vkvideo.ru", "ok.ru", "rutube.ru",
-    "dailymotion.com", "reddit.com", "twitch.tv", "x.com", "twitter.com",
+    "dailymotion.com", "reddit.com", "twitch.tv",
+    "x.com", "twitter.com",
 )
 
 VIDEO_EXTENSIONS = {
@@ -56,16 +58,10 @@ def redact_urls(value):
 
 
 class MonitoringBot(ExtBot):
-    """Отслеживает успешные ответы Telegram getUpdates."""
-
     async def get_updates(self, *args, **kwargs):
         global polling_heartbeat
-
         result = await super().get_updates(*args, **kwargs)
-
-        # Обновляем heartbeat только после успешного ответа Telegram.
         polling_heartbeat = time.monotonic()
-
         return result
 
 
@@ -109,26 +105,20 @@ async def stop_process(process):
     except ProcessLookupError:
         pass
     except Exception as error:
-        logger.warning(
-            "Ошибка остановки процесса: %s",
-            redact_urls(error),
-        )
+        logger.warning("Ошибка остановки процесса: %s", redact_urls(error))
 
     try:
         await asyncio.wait_for(process.wait(), timeout=5)
     except Exception as error:
-        logger.warning(
-            "Ошибка ожидания процесса: %s",
-            redact_urls(error),
-        )
+        logger.warning("Ошибка ожидания процесса: %s", redact_urls(error))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🎬 Добро пожаловать в ReelsMaster AI!\n\n"
         "Отправь ссылку на общедоступное видео.\n"
-        "Поддерживаются YouTube, TikTok, Instagram, VK, OK, Rutube, "
-        "Reddit, Twitch, X и Dailymotion.\n\n"
+        "Поддерживаются YouTube, TikTok, Instagram, Facebook, "
+        "VK, OK, Rutube, Reddit, Twitch, X и Dailymotion.\n\n"
         "/start — начать\n"
         "/help — помощь\n"
         "/about — о проекте"
@@ -218,10 +208,8 @@ async def process_download(message, url, status):
                         process.communicate(),
                         timeout=DOWNLOAD_TIMEOUT,
                     )
-
                 except asyncio.TimeoutError:
                     await stop_process(process)
-
                     await safe_edit(
                         status,
                         "⌛ Не удалось скачать видео за 90 секунд. "
@@ -267,7 +255,6 @@ async def process_download(message, url, status):
 
                 for line in reversed(stdout_text.splitlines()):
                     candidate = Path(line.strip().strip('"'))
-
                     if candidate.is_file():
                         filepath = candidate
                         break
@@ -294,7 +281,6 @@ async def process_download(message, url, status):
                         "Видео не найдено. Файлы: %s",
                         [path.name for path in files],
                     )
-
                     await safe_edit(
                         status,
                         "❌ Загрузка завершилась, но видеофайл не найден.",
@@ -369,7 +355,6 @@ async def process_download(message, url, status):
                 "Ошибка обработки видео: %s",
                 redact_urls(error),
             )
-
             await safe_edit(
                 status,
                 "❌ Произошла ошибка при обработке видео. "
@@ -430,14 +415,10 @@ async def health_check(reader, writer):
         await writer.drain()
 
     except Exception as error:
-        logger.warning(
-            "Health check: %s",
-            redact_urls(error),
-        )
+        logger.warning("Health check: %s", redact_urls(error))
 
     finally:
         writer.close()
-
         try:
             await writer.wait_closed()
         except Exception:
@@ -519,3 +500,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
