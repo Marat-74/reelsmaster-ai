@@ -122,17 +122,15 @@ MAX_DURATION_SEC = env_int("MAX_DURATION_SEC", 900, 30, 7200)
 MAX_TRANSCODE_SEC = env_int("MAX_TRANSCODE_SEC", 180, 0, 900)
 MAX_DOWNLOAD_BYTES = env_int("MAX_DOWNLOAD_MB", 150, 50, 500) * MB
 DOWNLOAD_TIMEOUT_SEC = env_int("DOWNLOAD_TIMEOUT_SEC", 300, 60, 1800)
-TRANSCODE_TIMEOUT_SEC = env_int("TRANSCODE_TIMEOUT_SEC", 900, 60, 3600)
+TRANSCODE_TIMEOUT_SEC = env_int("TRANSCODE_TIMEOUT_SEC", 480, 60, 900)
 # Столько секунд FFmpeg может не продвигаться, прежде чем считается зависшим.
-STALL_TIMEOUT_SEC = env_int("STALL_TIMEOUT_SEC", 120, 30, 900)
+STALL_TIMEOUT_SEC = env_int("STALL_TIMEOUT_SEC", 90, 30, 300)
 # Суммарная память бота и дочернего процесса, при превышении задача прерывается.
 MEMORY_LIMIT_MB = env_int("MEMORY_LIMIT_MB", 410, 256, 16000)
 ALLOWED_USER_IDS = env_ids("ALLOWED_USER_IDS")
 
 HEARTBEAT_SEC = 10
-# Шаг цикла наблюдения: тайм-ауты и прогресс FFmpeg.
 POLL_SEC = 0.5
-# Обход /proc и обход папки заметно нагружают слабый процессор, поэтому реже.
 MEMORY_CHECK_SEC = 1.0
 SIZE_CHECK_SEC = 3.0
 STATUS_UPDATE_SEC = 20
@@ -140,7 +138,6 @@ PROBE_TIMEOUT_SEC = 90
 REMUX_TIMEOUT_SEC = 240
 UPLOAD_TIMEOUT_SEC = 660
 KILL_GRACE_SEC = 3
-# Декодирование кадров крупнее 2560x1440 не помещается в 512 МБ.
 MAX_SOURCE_PIXELS = 2560 * 1440
 TAIL_LINES = 80
 LINE_LIMIT = 1000
@@ -166,6 +163,12 @@ class TooLargeError(UserError):
 class TooHeavyError(UserError):
     """Видео нельзя перекодировать на этом сервере (длинное или крупное)."""
 
+    def __init__(self, message: str = (
+        "🎞 Это видео слишком тяжёлое для обработки на бесплатном сервере. "
+        "Пришлите ролик покороче или с меньшим разрешением."
+    )) -> None:
+        super().__init__(message)
+
 
 class NoSuitableFormat(UserError):
     def __init__(self, height: int) -> None:
@@ -184,7 +187,7 @@ class ProcessTimeout(UserError):
 
 
 class MemoryExceeded(UserError):
-    during_transcode = False  # True: памяти не хватило при перекодировании
+    during_transcode = False
 
     def __init__(self) -> None:
         super().__init__(
@@ -236,7 +239,7 @@ def dir_size(path: Path) -> int:
                 if item.is_file():
                     total += item.stat().st_size
             except OSError:
-                pass  # файл переименовали или удалили во время обхода
+                pass
     except OSError:
         pass
     return total
@@ -276,12 +279,11 @@ def group_members(pgid: int) -> list:
             if int(fields[2]) == pgid and fields[0] not in (b"Z", b"X"):
                 members.append(int(entry))
         except (OSError, ValueError, IndexError):
-            pass  # процесс уже завершился
+            pass
     return members
 
 
 def group_rss_mb(pgid: int) -> float:
-    """Память всех процессов группы (yt-dlp, Deno, FFmpeg). Только Linux."""
     return sum(rss_mb(pid) for pid in group_members(pgid) or ())
 
 
@@ -293,26 +295,22 @@ def signal_group(pid: int, sig: int) -> None:
 
 
 async def stop_process(process, waiter, graceful: bool) -> None:
-    """Дожидается конца процесса и убирает оставшихся потомков его группы.
-
-    Если процесс штатно завершился и никого после себя не оставил, никакие
-    сигналы не посылаются.
-    """
+    """Останавливает процесс и его потомков, затем обязательно дожидается waiter."""
     try:
         if graceful and process.returncode is None:
             log.warning("Останавливаю группу процессов %s (SIGTERM)", process.pid)
             signal_group(process.pid, signal.SIGTERM)
             await asyncio.wait({waiter}, timeout=KILL_GRACE_SEC)
     finally:
-        # Выполняется, даже если во время ожидания пришла отмена задачи.
         members = group_members(process.pid)
         if process.returncode is None or members is None or members:
             log.warning("Принудительно завершаю группу %s (SIGKILL), процессы: %s",
                         process.pid, members)
             signal_group(process.pid, signal.SIGKILL)
+
     done, _ = await asyncio.wait({waiter}, timeout=10)
     if not done:
-        log.error("Процесс %s не завершился даже после SIGKILL", process.pid)
+        log.error("Процесс %s не завершился после SIGKILL", process.pid)
         waiter.cancel()
 
 
@@ -326,12 +324,14 @@ async def spawn_process(cmd: list, **options):
     except asyncio.CancelledError:
         process = await spawn
         signal_group(process.pid, signal.SIGKILL)
-        await asyncio.wait_for(process.communicate(), timeout=10)
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=10)
+        except asyncio.TimeoutError:
+            pass
         raise
 
 
 async def read_lines(stream, on_line) -> None:
-    """Читает поток кусками, не накапливая в памяти длинные строки."""
     pending = b""
     while True:
         chunk = await stream.read(4096)
@@ -349,8 +349,8 @@ async def read_lines(stream, on_line) -> None:
 @dataclass
 class ProcessResult:
     code: int
-    stdout: str  # заполняется только при capture_stdout=True
-    tail: str    # последние строки вывода
+    stdout: str
+    tail: str
 
 
 def describe_exit(code: int) -> str:
@@ -375,14 +375,9 @@ async def run_process(
     stall_timeout: float = None,
     on_progress=None,
 ) -> ProcessResult:
-    """Запускает команду под наблюдением.
-
-    Следит за общим тайм-аутом, зависанием (по прогрессу FFmpeg), размером
-    файлов и памятью; пишет в лог состояние каждые HEARTBEAT_SEC секунд.
-    При любом неуспехе последние строки вывода попадают в лог.
-    """
-    # Токен бота дочерним процессам не нужен.
-    env = {k: v for k, v in os.environ.items() if k not in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN")}
+    """Наблюдает за временем, прогрессом, памятью, размером файлов и дочерними процессами."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN")}
     env.update(TMPDIR=str(workdir), MALLOC_ARENA_MAX="2", PYTHONUNBUFFERED="1")
     tail = deque(maxlen=TAIL_LINES)
     captured = bytearray()
@@ -412,7 +407,7 @@ async def run_process(
             if not chunk:
                 return
             if len(captured) < 2 * MB:
-                captured.extend(chunk)
+                captured.extend(chunk[:2 * MB - len(captured)])
 
     readers = [
         asyncio.ensure_future(
@@ -438,7 +433,6 @@ async def run_process(
                 break
             now = loop.time()
             if process.returncode is not None:
-                # Процесс вышел, но его потомок держит каналы вывода открытыми.
                 exited_at = exited_at or now
                 if now - exited_at > KILL_GRACE_SEC:
                     signal_group(process.pid, signal.SIGKILL)
@@ -479,12 +473,12 @@ async def run_process(
                     label, now - started, process.pid, child_mb, total_mb,
                     files_bytes / MB, details,
                 )
-                # Отдельной задачей: медленный Telegram не должен тормозить контроль.
                 if on_progress is not None and (report_task is None or report_task.done()):
                     report_task = asyncio.ensure_future(on_progress(now - started))
 
             if total_mb > MEMORY_LIMIT_MB:
-                log.error("%s: память %.0f МБ выше предела %s МБ", label, total_mb, MEMORY_LIMIT_MB)
+                log.error("%s: память %.0f МБ выше предела %s МБ",
+                          label, total_mb, MEMORY_LIMIT_MB)
                 failure = MemoryExceeded()
             elif size_exceeded:
                 log.error("%s: превышен предел размера файлов", label)
@@ -507,24 +501,19 @@ async def run_process(
         log.error("%s: сбой наблюдения за процессом: %r", label, error)
         raise
     finally:
-        # Отменяем отчёт сразу, чтобы запоздалый процент не перезаписал следующий статус.
         if report_task is not None:
             report_task.cancel()
-        # При нехватке памяти и отмене ждать нельзя: сразу SIGKILL.
         graceful = isinstance(failure, (ProcessTimeout, TooLargeError))
         try:
             await stop_process(process, waiter, graceful=graceful)
         finally:
-            # Дожидаемся всех фоновых задач, даже если пришла повторная отмена.
             _, unfinished = await asyncio.wait(readers, timeout=5)
             for reader in unfinished:
                 reader.cancel()
             background = [*readers, waiter]
             if report_task is not None:
                 background.append(report_task)
-            for item in await asyncio.gather(*background, return_exceptions=True):
-                if isinstance(item, Exception):
-                    log.warning("%s: ошибка фоновой задачи: %r", label, item)
+            await asyncio.gather(*background, return_exceptions=True)
         code = process.returncode if process.returncode is not None else -signal.SIGKILL
         elapsed = loop.time() - started
         log.info("%s: завершён за %.1f с, %s, пик памяти %.0f МБ",
@@ -549,11 +538,9 @@ def log_tail(label: str, tail) -> None:
 # ---------------------------------------------------------------- yt-dlp
 
 def js_runtime_args() -> list:
-    """YouTube требует JavaScript-движок. Deno ставится из requirements.txt."""
     args = []
     try:
         import deno
-
         args += ["--js-runtimes", f"deno:{deno.find_deno_bin()}"]
     except (ImportError, FileNotFoundError):
         log.warning("Пакет deno не найден: YouTube может не работать")
@@ -563,20 +550,15 @@ def js_runtime_args() -> list:
 
 
 def build_format_selector(limit: int) -> str:
-    """Жёсткий предел по меньшей стороне кадра (720p и для 720x1280, и для 1280x720).
-
-    Форматы крупнее предела не выбираются вовсе. Форматы, о размере которых
-    площадка не сообщает, берутся только когда ничего другого нет.
-    """
-    within = (f"[aspect_ratio<1][width<={limit}]", f"[aspect_ratio>=1][height<={limit}]")
-    # Сначала ищем готовый H.264: его не нужно перекодировать на слабом процессоре.
+    within = (f"[aspect_ratio<1][width<={limit}]",
+              f"[aspect_ratio>=1][height<={limit}]")
     h264 = "[vcodec~='^(avc|h264)'][width>=?360][height>=?360]"
     filters_by_priority = [h264 + bound for bound in within]
     filters_by_priority += list(within)
     filters_by_priority += [
-        f"[width<=?0][height<={limit}]",  # известна только высота
-        f"[height<=?0][width<={limit}]",  # известна только ширина
-        "[width<=?0][height<=?0]",        # размер неизвестен
+        f"[width<=?0][height<={limit}]",
+        f"[height<=?0][width<={limit}]",
+        "[width<=?0][height<=?0]",
     ]
     return "/".join(f"bv*{f}+ba/b{f}/bv*{f}" for f in filters_by_priority)
 
@@ -589,11 +571,9 @@ def build_ytdlp_command(url: str, workdir: Path, height: int) -> list:
         "--no-progress",
         "--no-playlist",
         "--playlist-items", "1",
-        # Универсальный экстрактор выключен: бот не ходит по произвольным адресам.
         "--use-extractors", "default,-generic",
         "--match-filters", f"!is_live & duration<=?{MAX_DURATION_SEC}",
         "--format", build_format_selector(height),
-        # res - это меньшая сторона кадра, поэтому вертикальные 720x1280 тоже "720".
         "--format-sort", f"res:{height},vcodec:h264,acodec:aac,ext:mp4:m4a",
         "--merge-output-format", "mp4/mkv",
         "--max-filesize", str(MAX_DOWNLOAD_BYTES),
@@ -612,6 +592,9 @@ def build_ytdlp_command(url: str, workdir: Path, height: int) -> list:
 
 
 ERROR_RULES = (
+    (("unexpected response from webpage request",),
+     "⚠️ TikTok не отдал данные о ролике. Возможно, площадка изменила защиту "
+     "или временно ограничила сервер. Попробуйте позже."),
     (("drm protect", "drm-protect", "use of drm"),
      "🔒 Видео защищено DRM. Такие видео бот не скачивает."),
     (("not a bot", "captcha"),
@@ -661,7 +644,6 @@ def explain_ytdlp_error(output: str) -> str:
 
 def find_download(workdir: Path):
     for item in sorted(workdir.glob("video.*")):
-        # Только итоговый файл video.<ext>, без фрагментов вида video.f137.mp4.
         if item.is_file() and item.name.count(".") == 1 and item.suffix.lower() in VIDEO_SUFFIXES:
             return item
     return None
@@ -673,7 +655,6 @@ async def download(url: str, workdir: Path, height: int) -> Path:
         build_ytdlp_command(url, workdir, height),
         workdir,
         DOWNLOAD_TIMEOUT_SEC,
-        # Запас на склейку: во время неё на диске лежат и дорожки, и результат.
         size_check=lambda total: total > 2 * MAX_DOWNLOAD_BYTES,
     )
     if "File is larger than max-filesize" in result.tail:
@@ -704,10 +685,10 @@ async def download(url: str, workdir: Path, height: int) -> Path:
 class MediaInfo:
     video_codec: str
     pixel_format: str
-    audio_codec: str  # пустая строка, если звука нет
+    audio_codec: str
     width: int
     height: int
-    duration: float  # 0, если неизвестна
+    duration: float
     fps: float = 0.0
 
 
@@ -777,7 +758,6 @@ async def probe(path: Path, workdir: Path) -> MediaInfo:
 
 
 def is_h264_ready(info: MediaInfo) -> bool:
-    """Видеодорожку можно скопировать в MP4 без перекодирования."""
     return (
         info.video_codec == "h264"
         and info.pixel_format in ("yuv420p", "yuvj420p")
@@ -809,8 +789,7 @@ def check_can_transcode(info: MediaInfo) -> None:
 
 
 def transcode_timeout(duration: float) -> float:
-    """Чем короче ролик, тем меньше ждём; не дольше TRANSCODE_TIMEOUT_SEC."""
-    return min(float(TRANSCODE_TIMEOUT_SEC), max(300.0, 120 + duration * 8))
+    return min(float(TRANSCODE_TIMEOUT_SEC), max(180.0, 90 + duration * 5))
 
 
 def build_ffmpeg_command(source: Path, target: Path, info: MediaInfo, copy_video: bool) -> list:
@@ -827,7 +806,6 @@ def build_ffmpeg_command(source: Path, target: Path, info: MediaInfo, copy_video
         available = total_bitrate - 96_000
         if available < 200_000:
             raise TooLargeError()
-        # 720p только для коротких роликов: на слабом процессоре 480p заметно быстрее.
         side = 720 if info.duration <= 60 and available >= 1_000_000 else 480
         bitrate = min(available, 2_500_000 if side == 720 else 1_200_000)
         chain = [
@@ -857,7 +835,7 @@ async def run_ffmpeg(source, target, info, copy_video, workdir, notify) -> int:
     mode = "перепаковка без перекодирования" if copy_video else "перекодирование в H.264"
     timeout = REMUX_TIMEOUT_SEC if copy_video else transcode_timeout(info.duration)
     title = "📦 Упаковываю в MP4" if copy_video else "🎞 Конвертирую в совместимый MP4"
-    log.info("Конвертация: %s", mode)
+    log.info("Конвертация: %s; лимит ожидания %.0f с", mode, timeout)
     await notify(f"{title}…")
     progress = {}
     last_update = 0.0
@@ -872,7 +850,10 @@ async def run_ffmpeg(source, target, info, copy_video, workdir, notify) -> int:
         except ValueError:
             done = 0.0
         percent = f" {min(99, int(done * 100 / info.duration))}%" if info.duration > 0 else ""
-        await notify(f"{title}…{percent}\nПрошло {int(elapsed)} с. На бесплатном сервере это небыстро.")
+        await notify(
+            f"{title}…{percent}\nПрошло {int(elapsed)} с. "
+            "На бесплатном сервере это небыстро."
+        )
 
     result = await run_process(
         "FFmpeg",
@@ -888,11 +869,9 @@ async def run_ffmpeg(source, target, info, copy_video, workdir, notify) -> int:
 
 
 async def transcode(source, target, info, workdir, notify) -> int:
-    """Перекодирование; нехватка памяти помечается, чтобы попробовать 360p."""
     try:
         code = await run_ffmpeg(source, target, info, False, workdir, notify)
         if code == -signal.SIGKILL:
-            # SIGKILL не от бота - обычно это нехватка памяти.
             raise MemoryExceeded()
     except MemoryExceeded as error:
         error.during_transcode = True
@@ -934,20 +913,16 @@ async def make_mp4(source: Path, info: MediaInfo, workdir: Path, notify):
 
 
 def lower_quality_may_help(error: UserError, info: MediaInfo, size: int) -> bool:
-    """Есть ли смысл скачивать то же видео заново в 360p после этой ошибки."""
     if 0 < min(info.width, info.height) <= 360:
-        return False  # меньшей версии ждать неоткуда
+        return False
     if isinstance(error, MemoryExceeded):
         return error.during_transcode
     if is_h264_ready(info):
-        # Меньший H.264 можно просто скопировать, даже если ролик длинный.
         return isinstance(error, TooLargeError) or size > MAX_UPLOAD_BYTES
-    # Нужно перекодирование: для слишком длинного ролика 360p ничего не изменит.
     return isinstance(error, TooLargeError) and duration_fits_transcode(info)
 
 
 async def prepare_video(url: str, workdir: Path, notify):
-    """Скачивает в 720p; в 360p - только если меньшая версия может помочь."""
     problem = None
     for height in (720, 360):
         attempt = workdir / str(height)
@@ -963,7 +938,6 @@ async def prepare_video(url: str, workdir: Path, notify):
             except NoSuitableFormat:
                 if problem is None:
                     raise
-                # Меньшей версии нет: пользователю важна причина отказа от первой.
                 break
             await notify("🔍 Проверяю видео…")
             info = await probe(source, attempt)
@@ -1014,6 +988,8 @@ class JobLimiter:
 
 limiter = JobLimiter(MAX_CONCURRENT, MAX_QUEUE)
 active_jobs = set()
+user_jobs = {}
+manual_cancelled_users = set()
 
 
 def is_allowed(update: Update) -> bool:
@@ -1024,7 +1000,6 @@ def is_allowed(update: Update) -> bool:
 
 
 async def safe_edit(status: Message, text: str, timeout: float = 30) -> None:
-    """Обновляет статус. Сбой Telegram здесь не должен прерывать обработку."""
     try:
         await asyncio.wait_for(
             status.edit_text(text, read_timeout=15, write_timeout=15, connect_timeout=10),
@@ -1056,9 +1031,31 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "VK, Rutube и другие площадки), и я верну его в MP4.\n\n"
         f"Ограничения: готовый файл до {MAX_UPLOAD_BYTES // 1_000_000} МБ, длительность до {MAX_DURATION_SEC // 60} мин; "
         f"если нужно перекодирование, то до {MAX_TRANSCODE_SEC} с. "
+        "Команда /cancel останавливает вашу текущую обработку. "
         "Закрытые и защищённые видео не скачиваются. "
         "Скачивайте только то, на что у вас есть право.",
     )
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Останавливает только текущую задачу пользователя."""
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    if not is_allowed(update):
+        await safe_reply(message, "Этот бот закрыт для посторонних.")
+        return
+    task = user_jobs.get(user.id)
+    if task is None or task.done():
+        await safe_reply(message, "У тебя сейчас нет активной обработки.")
+        return
+    manual_cancelled_users.add(user.id)
+    if not task.cancel():
+        manual_cancelled_users.discard(user.id)
+        await safe_reply(message, "Обработка уже завершилась.")
+        return
+    await safe_reply(message, "🛑 Останавливаю твою обработку. Подожди немного.")
 
 
 async def keep_alive_log(label: str) -> None:
@@ -1072,7 +1069,6 @@ async def keep_alive_log(label: str) -> None:
 async def send_result(message: Message, path: Path, info: MediaInfo) -> None:
     async def send_once() -> None:
         with path.open("rb") as handle:
-            # read_file_handle=False: файл уходит потоком, а не читается в память целиком.
             await message.reply_video(
                 video=InputFile(handle, filename="reelsmaster.mp4", read_file_handle=False),
                 duration=int(info.duration) or None,
@@ -1140,10 +1136,12 @@ async def process_job(message: Message, user_id: int, url: str, job_id: str) -> 
     except asyncio.CancelledError:
         log.warning("Задача отменена")
         if status:
-            await safe_edit(
-                status, "🔄 Бот перезапускается. Пришлите ссылку ещё раз через пару минут.",
-                timeout=5,
-            )
+            if user_id in manual_cancelled_users:
+                manual_cancelled_users.discard(user_id)
+                cancel_text = "🛑 Обработка остановлена. Можешь прислать другую ссылку."
+            else:
+                cancel_text = "🔄 Бот перезапускается. Пришлите ссылку ещё раз через пару минут."
+            await safe_edit(status, cancel_text, timeout=5)
         raise
     except UserError as error:
         log.warning("Задача не выполнена (%s): %s", type(error).__name__, error)
@@ -1158,7 +1156,6 @@ async def process_job(message: Message, user_id: int, url: str, job_id: str) -> 
                 "пришлите ссылку ещё раз.",
             )
     except BadRequest as error:
-        # BadRequest - подкласс NetworkError, поэтому проверяется раньше него.
         log.exception("Telegram отклонил запрос: %r", error)
         if status:
             await safe_edit(status, f"⚠️ Telegram не принял файл. Код ошибки: {job_id}")
@@ -1167,12 +1164,12 @@ async def process_job(message: Message, user_id: int, url: str, job_id: str) -> 
         if status:
             await safe_edit(status, f"📡 Сбой связи с Telegram. Повторите позже. Код: {job_id}")
     except Exception as error:
-        # repr и имя типа: у части исключений str() пустой, и в логе не видно причины.
         log.exception("Ошибка обработки видео: %s %s", type(error).__name__, redact(repr(error)))
         if status:
             await safe_edit(status, f"⚠️ Внутренняя ошибка. Код: {job_id}")
     finally:
         limiter.release(user_id)
+        manual_cancelled_users.discard(user_id)
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1196,15 +1193,18 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except UserError as error:
         await safe_reply(message, str(error))
         return
-    # Своя задача вместо долгого обработчика: при остановке бота её можно отменить.
+
     task = asyncio.create_task(process_job(message, user.id, url, uuid.uuid4().hex[:8]))
     active_jobs.add(task)
+    user_jobs[user.id] = task
 
     def finished(done: asyncio.Task) -> None:
         active_jobs.discard(done)
-        # Если задачу отменили до запуска, её finally не выполнялся.
+        if user_jobs.get(user.id) is done:
+            user_jobs.pop(user.id, None)
         if done.cancelled():
             limiter.release(user.id)
+            manual_cancelled_users.discard(user.id)
 
     task.add_done_callback(finished)
 
@@ -1269,7 +1269,6 @@ def start_health_server(port: int) -> ThreadingHTTPServer:
 
 
 def acquire_instance_lock(token: str):
-    """Не даёт запустить на этой машине вторую копию с тем же токеном."""
     if fcntl is None:
         return None
     digest = hashlib.sha256(token.encode()).hexdigest()[:16]
@@ -1302,6 +1301,7 @@ def build_application(token: str) -> Application:
         .build()
     )
     application.add_handler(CommandHandler(["start", "help"], start_command))
+    application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(
         MessageHandler(
             filters.UpdateType.MESSAGE & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
